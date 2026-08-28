@@ -1,6 +1,6 @@
-// edge/edge/main.go — WebTransport-edge (Go).
+// webtransport-protobuf-go-edge/edge/main.go — WebTransport-edge (Go).
 //
-// Модель (корневой AGENTS.md §1 + server/AGENTS.md «WebTransport-edge» a
+// Модель (корневой AGENTS.md §1 + webtransport-protobuf-nodejs-server/AGENTS.md «WebTransport-edge» a
 // + PROTOCOL.md §2 «Фрейминг» + §5 «Серверный транспорт»):
 //
 //     [браузер] ⇄ [Go edge: H3/QUIC, ALPN h3, leaf cert] ⇄ [TCP 127.0.0.1] ⇄ [Node]
@@ -23,8 +23,8 @@
 // Конфигурация (env):
 //   AWP_EDGE_ADDR          — WebTransport listen addr  (default 127.0.0.1:9443)
 //   AWP_EDGE_NODE_ADDR     — Node upstream TCP addr    (default 127.0.0.1:8444)
-//   AWP_EDGE_CERT_FILE     — путь к leaf.pem           (default .../certs/leaf/leaf.pem)
-//   AWP_EDGE_KEY_FILE      — путь к leaf.key           (default .../certs/leaf/leaf.key)
+//   AWP_EDGE_CERT_FILE     — путь к leaf.pem           (default .../webtransport-protobuf-certs/leaf/leaf.pem)
+//   AWP_EDGE_KEY_FILE      — путь к leaf.key           (default .../webtransport-protobuf-certs/leaf/leaf.key)
 //   AWP_EDGE_PROTOCOL      — application protocol      (default awp-v1)
 //
 // Запуск:
@@ -111,7 +111,7 @@ func main() {
 	}
 	webtransport.ConfigureHTTP3Server(h3Server)
 	mux := http.NewServeMux()
-	// dev-инструмент: видим ВСЕ входящие (method/path/proto/host/origin + :protocol),
+	// dev-инструмент: видим ВСЕ входящие (method/path/webtransport-protobuf-proto/host/origin + :protocol),
 	// чтобы отличить «браузер вообще не пришёл» от «пришёл но с другими параметрами».
 	loggingMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[edge] REQ method=%s path=%q proto=%s host=%s origin=%s :protocol=%q",
@@ -209,16 +209,17 @@ func main() {
 	<-make(chan struct{}) // блок: пока не SIGKILL/exit сверху
 }
 
-// Путь к leaf-сертификату. Вычисляется относительно CWD (workspace-root или edge/).
+// Путь к leaf-сертификату. Вычисляется относительно CWD (workspace-root или webtransport-protobuf-go-edge/).
 // В проде — override через AWP_EDGE_CERT_FILE (не зависит от layout).
 func defaultLocal(relInsideWorkspace, relFromEdge string) string {
-	// Если запущен из workspace root — certs/leaf/leaf.pem.
-	// Если из edge/ — ../certs/leaf/leaf.pem.
+	// Если запущен из workspace root — webtransport-protobuf-certs/leaf/leaf.pem.
+	// Если из webtransport-protobuf-go-edge/ — ../webtransport-protobuf-certs/leaf/leaf.pem.
 	if _, err := os.Stat(relInsideWorkspace); err == nil {
 		return relInsideWorkspace
 	}
 	return relFromEdge
 }
 
-var defaultCertPath = defaultLocal("certs/leaf/leaf.pem", "../certs/leaf/leaf.pem")
-var defaultKeyPath = defaultLocal("certs/leaf/leaf.key", "../certs/leaf/leaf.key")
+var defaultCertPath = defaultLocal("webtransport-protobuf-certs/leaf/leaf.pem", "../webtransport-protobuf-certs/leaf/leaf.pem")
+
+var defaultKeyPath = defaultLocal("webtransport-protobuf-certs/leaf/leaf.key", "../webtransport-protobuf-certs/leaf/leaf.key")

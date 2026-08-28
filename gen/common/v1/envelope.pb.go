@@ -1,7 +1,7 @@
 // =============================================================================
 // common/v1/envelope.proto — единственная wire-формула (v1)
 //
-// Envelope — единственный тип, который летает между web/ и server/.
+// Envelope — единственный тип, который летает между webtransport-protobuf-angular-web/ и webtransport-protobuf-nodejs-server/.
 // Внутрь — oneof payload: каждое известное сообщение (домены: auth.v1, ...).
 //
 // Принципы:
@@ -62,7 +62,7 @@ type Envelope struct {
 	// Время отправки по часам отправителя (sender clock; не для
 	// критического ordering — только для latency-замера и логов).
 	SentAt *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=sent_at,json=sentAt,proto3" json:"sent_at,omitempty"`
-	// Версия контракта, которой говорит sender (см. proto/PROTOCOL.md §7).
+	// Версия контракта, которой говорит sender (см. webtransport-protobuf-proto/PROTOCOL.md §7).
 	// 1 = v1. Используется для логирования и future-совместимости;
 	// не для выбора wire-формата (format задаётся самим протоколом).
 	ProtocolVersion uint32 `protobuf:"varint,3,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`

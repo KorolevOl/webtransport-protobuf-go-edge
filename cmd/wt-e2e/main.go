@@ -321,7 +321,7 @@ func call(sess *wt.Session, req *envv1.Envelope) (*envv1.Envelope, error) {
 func loadTLS() (*tls.Config, error) {
 	caPath := "certs/ca/ca.pem"
 	if _, err := os.Stat(caPath); err != nil {
-		caPath = "../certs/ca/ca.pem"
+		caPath = "../webtransport-protobuf-certs/ca/ca.pem"
 	}
 	b, err := os.ReadFile(caPath)
 	if err != nil {
