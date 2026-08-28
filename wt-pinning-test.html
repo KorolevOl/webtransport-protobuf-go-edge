@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>AWP WT PINNING-TEST</title>
+<style>body{font:15px/1.7 monospace;background:#0d1117;color:#c9d1d9;padding:24px}
+.ok{color:#3fb950}.fail{color:#f85149}pre{background:#161b22;padding:12px;border-radius:6px;white-space:pre-wrap}</style>
+</head>
+<body>
+<h2>AWP WebTransport — cert-pinning probe (как официальный interop_chrome)</h2>
+<pre id="out">running…</pre>
+<script>
+const OUT = document.getElementById('out');
+function log(kind, t){ OUT.textContent += `\n[${kind}] ${t}`; }
+// SHA-256 leaf cert (пinned) — как в interop_chrome
+const CERT = [0xe5,0xcc,0xd3,0x24,0xbf,0xe0,0xc1,0x07,0x2d,0x44,0x75,0xbd,
+              0x43,0x50,0x41,0x95,0xd3,0x7a,0xad,0x95,0x95,0xdd,0xd3,0x32,
+              0x62,0xce,0x57,0x4f,0x3d,0x18,0xa1,0x50];
+async function tryConnect(url, label, opts){
+  try {
+    const wt = new WebTransport(url, opts);
+    await wt.ready;
+    log("ok", `${label} [${url}]: HANDSHAKE OK, protocol=${JSON.stringify(wt.protocol)}`);
+    wt.close();
+    return true;
+  } catch (e) { log("fail", `${label} [${url}]: ${e.name}: ${e.message}`); return false; }
+}
+const PIN = { serverCertificateHashes:[{algorithm:"sha-256", value:new Uint8Array(CERT)}] };
+(async () => {
+  log("info", `secureContext=${window.isSecureContext} wt=${typeof WebTransport}`);
+  // decisive: IPv4 literal vs IPv6-friendly 'localhost', BOTH with pinning
+  await tryConnect("https://127.0.0.1:9443/awp", "IPV4+pin", PIN);
+  await tryConnect("https://localhost:9443/awp", "LOCL+pin", PIN);
+})();
+</script>
+</body></html>

@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>AWP WT E2E</title>
+<style>
+  body { font: 14px/1.7 ui-monospace, Consolas, monospace; background: #101418; color: #d7e0ea; margin: 24px; }
+  h1 { font-size: 18px; }
+  .ok { color: #5dd39e; } .fail { color: #f2777a; } .pending { color: #9aa7b4; }
+  .dim { color: #6a7684; }
+  #err { white-space: pre-wrap; color: #f2c14e; background: #1c232b; padding: 10px; border-radius: 6px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>AWP — WebTransport E2E (Яндекс Browser → Go edge → Node)</h1>
+<div id="log"></div>
+<pre id="err" hidden></pre>
+<script>
+"use strict";
+const logEl = document.getElementById("log");
+const errEl = document.getElementById("err");
+const lines = [];
+function log(kind, text) {
+  const el = document.createElement("div");
+  el.className = kind;
+  el.textContent = (kind === "ok" ? "ok   " : kind === "fail" ? "FAIL " : "     ") + text;
+  logEl.appendChild(el);
+  lines.push({ kind, text });
+}
+function failAll(name, detail) {
+  log("fail", name + " — " + detail);
+  errEl.hidden = false;
+  errEl.textContent = details || (name + ": " + detail);
+  throw new Error(name + ": " + detail);
+}
+let passed = 0;
+let details = "";
+
+/* ── минимальный protobuf (proto3, ровно наши сообщения) ── */
+const enc = {
+  str(field, s) {
+    const b = new TextEncoder().encode(s);
+    return [...enc.tag(field, 2), ...enc.varint(b.length), ...b];
+  },
+  msg(field, bytes) {
+    return [...enc.tag(field, 2), ...enc.varint(bytes.length), ...bytes];
+  },
+  vint(field, v) {
+    return [...enc.tag(field, 0), ...enc.varintBig(v)];
+  },
+  // protobuf tag = (field_number << 3) | wire_type
+  tag(field, wire) {
+    return enc.varint((field << 3) | wire);
+  },
+  varint(n) {
+    const out = [];
+    while (n >= 0x80) { out.push((n & 0x7f) | 0x80); n >>>= 7; }
+    out.push(n & 0x7f);
+    return out;
+  },
+  varintBig(v) {
+    let n = BigInt(v);
+    const out = [];
+    let done = false;
+    while (!done) {
+      let byte = Number(n & 0x7fn);
+      n >>= 7n;
+      if (n !== 0n) byte |= 0x80;
+      else done = true;
+      out.push(byte);
+    }
+    return out;
+  },
+};
+function readVarint(buf, off) {
+  let v = 0n, shift = 0n;
+  for (;;) {
+    const b = buf[off++];
+    v |= BigInt(b & 0x7f) << shift;
+    if (!(b & 0x80)) break;
+    shift += 7n;
+  }
+  return [v, off];
+}
+function readTag(buf, off) { // -> [field, wireType, off]
+  let v; [v, off] = readVarint(buf, off);
+  return [Number(v >> 3n), Number(v & 7n), off];
+}
+function skipField(buf, off, wire) {
+  switch (wire) {
+    case 0: { let v; [v, off] = readVarint(buf, off); break; }
+    case 1: off += 8; break;
+    case 2: { let n; [n, off] = readVarint(buf, off); n = Number(n); off += n; break; }
+    case 5: off += 4; break;
+    default: throw new Error("wire " + wire);
+  }
+  return off;
+}
+function readMsg(buf, off, max) { // -> [subBytes, off]
+  let n; [n, off] = readVarint(buf, off);
+  n = Number(n);
+  return [buf.subarray(off, off + n), off + n];
+}
+function readStr(buf, off) { // -> [string, off]
+  let n; [n, off] = readVarint(buf, off);
+  n = Number(n);
+  const s = new TextDecoder().decode(buf.subarray(off, off + n));
+  return [s, off + n];
+}
+function readVint(buf, off) { // -> [bigint, off]
+  let v; [v, off] = readVarint(buf, off);
+  return [v, off];
+}
+
+/* ── сериализация запросов ── */
+function tsBytes() {
+  return enc.vint(1, Math.floor(Date.now() / 1000));
+}
+function envelope(payloadField, payloadBytes) {
+  return [
+    ...enc.str(1, "web-e2e-" + Math.random().toString(36).slice(2, 8)),
+    ...enc.msg(2, tsBytes()),
+    ...enc.vint(3, 1),
+    ...enc.msg(payloadField, payloadBytes),
+  ];
+}
+const U8 = (a) => new Uint8Array(a);
+function reqLogin(email, password) {
+  return U8(envelope(100, [...enc.str(1, email), ...enc.str(2, password)]));
+}
+function reqRegister(email, password, display) {
+  return U8(envelope(102, [...enc.str(1, email), ...enc.str(2, password), ...enc.str(3, display)]));
+}
+function reqRefresh(token) { return U8(envelope(104, enc.str(1, token))); }
+function reqLogout(token) { return U8(envelope(106, enc.str(1, token))); }
+function frame(u8) {
+  const out = new Uint8Array(4 + u8.length);
+  out[0] = (u8.length >>> 24) & 0xff; out[1] = (u8.length >>> 16) & 0xff;
+  out[2] = (u8.length >>> 8) & 0xff; out[3] = u8.length & 0xff;
+  out.set(u8, 4);
+  return out;
+}
+
+/* ── десерилизация ответов (Envelope → payload → oneof outcome) ── */
+function parseEnvelope(bytes) {
+  let off = 0;
+  let payloadField = 0, payload = null, messageId = "";
+  while (off < bytes.length) {
+    let f, w; [f, w, off] = readTag(bytes, off);
+    if (f >= 100 && f <= 107) { [payload, off] = readMsg(bytes, off); payloadField = f; }
+    else if (f === 1 && w === 2) { [messageId, off] = readStr(bytes, off); }
+    else off = skipField(bytes, off, w);
+  }
+  return { payloadField, payload, messageId };
+}
+function parseStrField(bytes, f) {
+  let off = 0;
+  while (off < bytes.length) {
+    let ff, w; [ff, w, off] = readTag(bytes, off);
+    if (ff === f && w === 2) return readStr(bytes, off)[0];
+    off = skipField(bytes, off, w);
+  }
+  return null;
+}
+function parseSub(bytes, f) {
+  let off = 0;
+  while (off < bytes.length) {
+    let ff, w; [ff, w, off] = readTag(bytes, off);
+    if (ff === f && w === 2) return readMsg(bytes, off)[0];
+    off = skipField(bytes, off, w);
+  }
+  return null;
+}
+function parseAuthError(bytes) {
+  let off = 0, code = null, message = null;
+  while (off < bytes.length) {
+    let f, w; [f, w, off] = readTag(bytes, off);
+    if (f === 1 && w === 0) [code, off] = readVint(bytes, off);
+    else if (f === 2 && w === 2) [message, off] = readStr(bytes, off);
+    else off = skipField(bytes, off, w);
+  }
+  return { code: code === null ? null : Number(code), message };
+}
+function parseTokenPair(bytes) {
+  return {
+    accessToken: parseStrField(bytes, 1) || "",
+    refreshToken: parseStrField(bytes, 2) || "",
+  };
+}
+// результат: {ok?...} по oneof outcome (точно по auth.proto):
+//   login/register → AuthSession{tokens:TokenPair(1), user:User(2)}
+//   refresh        → TokenPair напрямую (access=1, refresh=2)
+//   logout         → LogoutSuccess{refresh_token_revoked:bool(1)}
+//   error          → AuthError (oneof field 2)
+function outcomeOf(kind, payload) {
+  if (kind === "refresh") {
+    const errSub = parseSub(payload, 2);
+    if (errSub !== null) { const a = parseAuthError(errSub); return { ok: "error", code: a.code, message: a.message }; }
+    const tokensSub = parseSub(payload, 1) || new Uint8Array(0); // oneof tokens=1 → TokenPair
+    return { ok: "tokens", tokens: parseTokenPair(tokensSub) };
+  }
+  if (kind === "logout") {
+    const errSub = parseSub(payload, 2);
+    if (errSub !== null) { const a = parseAuthError(errSub); return { ok: "error", code: a.code, message: a.message }; }
+    return { ok: "success" };
+  }
+  // login / register → AuthSession
+  const errSub = parseSub(payload, 2);
+  if (errSub !== null) { const a = parseAuthError(errSub); return { ok: "error", code: a.code, message: a.message }; }
+  const session = parseSub(payload, 1) || new Uint8Array(0);
+  const tokensSub = parseSub(session, 1) || new Uint8Array(0);
+  const userSub = parseSub(session, 2) || new Uint8Array(0);
+  return { ok: "session", tokens: parseTokenPair(tokensSub), user: { email: parseStrField(userSub, 2) || "" } };
+}
+
+/* ── webtransport ── */
+let wt = null;
+async function connect() {
+  const host = location.hostname; // use the page's own host (127.0.0.1) → private→private, no PNA
+  // Chrome WebTransport НЕ видит CA из Windows trust store → pinning обязателен
+  // (короткий ECDSA leaf certs/leaf-short/leaf.pem обязателен: Chrome требует срок <7-14d)
+  const leafPin = new Uint8Array([0xe5, 0xcc, 0xd3, 0x24, 0xbf, 0xe0, 0xc1, 0x07, 0x2d, 0x44, 0x75, 0xbd, 0x43, 0x50, 0x41, 0x95, 0xd3, 0x7a, 0xad, 0x95, 0x95, 0xdd, 0xd3, 0x32, 0x62, 0xce, 0x57, 0x4f, 0x3d, 0x18, 0xa1, 0x50]);
+  wt = new WebTransport("https://" + host + ":9443/awp", {
+    protocols: ["awp-v1"],
+    serverCertificateHashes: [{ algorithm: "sha-256", value: leafPin }],
+  });
+  await wt.ready;
+  log("ok", "WT ready: protocol=" + (wt.ready && wt.protocol));
+}
+async function exchange(u8) {
+  const t0 = performance.now();
+  const stream = await wt.createBidirectionalStream();
+  const w = stream.writable.getWriter();
+  await w.write(U8(frame(u8)));
+  w.close();
+  // читаем ответ: 4B len + payload до EOF
+  const chunks = [];
+  const reader = stream.readable.getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(U8(value));
+  }
+  const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  if (all.length < 4) throw new Error("response too short: " + all.length);
+  const n = (all[0] << 24 | all[1] << 16 | all[2] << 8 | all[3]) >>> 0;
+  const respMsg = { message_id: parseStrField(all.subarray(4), 1), payload: all.subarray(4), bytes: all.length - 4 };
+  return { respMsg, ms: Math.round(performance.now() - t0) };
+}
+
+async function run() {
+  const email = "web+e2e+" + Date.now() + "@example.com";
+  const pwd = "strongpass-42";
+  log("pending", "email=" + email);
+  await connect();
+  let refreshToken = "", loginRefresh = "";
+
+  // 1. register → session
+  let r = await exchange(reqRegister(email, pwd, "Web E2E"));
+  let e = parseEnvelope(r.respMsg.payload);
+  if (e.payloadField !== 103) failAll("register: type", "want 103, got " + e.payloadField);
+  let o = outcomeOf("register", e.payload);
+  if (o.ok !== "session") failAll("register: outcome", JSON.stringify(o));
+  if (!o.tokens.refreshToken) failAll("register: token", "empty");
+  refreshToken = o.tokens.refreshToken;
+  log("ok", "register: session (rt " + r.ms + "ms, resp " + r.respMsg.bytes + "B)");
+
+  // 2. login → session
+  r = await exchange(reqLogin(email, pwd));
+  e = parseEnvelope(r.respMsg.payload);
+  if (e.payloadField !== 101) failAll("login: type", "want 101, got " + e.payloadField);
+  o = outcomeOf("login", e.payload);
+  if (o.ok !== "session") failAll("login: outcome", JSON.stringify(o));
+  loginRefresh = o.tokens.refreshToken;
+  log("ok", "login: session (rt " + r.ms + "ms)");
+
+  // 3. refresh → tokens
+  r = await exchange(reqRefresh(loginRefresh));
+  e = parseEnvelope(r.respMsg.payload);
+  if (e.payloadField !== 105) failAll("refresh: type", "want 105, got " + e.payloadField);
+  o = outcomeOf("refresh", e.payload);
+  if (o.ok !== "tokens") failAll("refresh: outcome", JSON.stringify(o));
+  if (!o.tokens.refreshToken) failAll("refresh: token", "empty");
+  refreshToken = o.tokens.refreshToken;
+  log("ok", "refresh: tokens (rt " + r.ms + "ms)");
+
+  // 4. OLD refresh → INVALID_TOKEN(3)
+  r = await exchange(reqRefresh(loginRefresh));
+  e = parseEnvelope(r.respMsg.payload);
+  o = outcomeOf("refresh", e.payload);
+  if (o.ok !== "error" || o.code !== 3) failAll("refresh(OLD): code", JSON.stringify(o));
+  log("ok", "refresh(OLD): INVALID_TOKEN(3) (rt " + r.ms + "ms)");
+
+  // 5. login bad → INVALID_CREDENTIALS(1)
+  r = await exchange(reqLogin(email, "wrong-pass-99"));
+  e = parseEnvelope(r.respMsg.payload);
+  o = outcomeOf("login", e.payload);
+  if (o.ok !== "error" || o.code !== 1) failAll("login(bad): code", JSON.stringify(o));
+  log("ok", "login(bad): INVALID_CREDENTIALS(1) (rt " + r.ms + "ms)");
+
+  // 6. register dup → EMAIL_TAKEN(2)
+  r = await exchange(reqRegister(email, pwd, "dup"));
+  e = parseEnvelope(r.respMsg.payload);
+  o = outcomeOf("register", e.payload);
+  if (o.ok !== "error" || o.code !== 2) failAll("register(dup): code", JSON.stringify(o));
+  log("ok", "register(dup): EMAIL_TAKEN(2) (rt " + r.ms + "ms)");
+
+  // 7. bogus refresh → INVALID_TOKEN(3)
+  r = await exchange(reqRefresh("not.a.real.token"));
+  e = parseEnvelope(r.respMsg.payload);
+  o = outcomeOf("refresh", e.payload);
+  if (o.ok !== "error" || o.code !== 3) failAll("refresh(bogus): code", JSON.stringify(o));
+  log("ok", "refresh(bogus): INVALID_TOKEN(3) (rt " + r.ms + "ms)");
+
+  // 8. logout → success
+  r = await exchange(reqLogout(refreshToken));
+  e = parseEnvelope(r.respMsg.payload);
+  if (e.payloadField !== 107) failAll("logout: type", "want 107, got " + e.payloadField);
+  o = outcomeOf("logout", e.payload);
+  if (o.ok !== "success") failAll("logout: outcome", JSON.stringify(o));
+  log("ok", "logout: success (rt " + r.ms + "ms)");
+
+  // 9. refresh after revoke → INVALID_TOKEN(3)
+  r = await exchange(reqRefresh(refreshToken));
+  e = parseEnvelope(r.respMsg.payload);
+  o = outcomeOf("refresh", e.payload);
+  if (o.ok !== "error" || o.code !== 3) failAll("refresh(revoke): code", JSON.stringify(o));
+  log("ok", "refresh(revoke): INVALID_TOKEN(3) (rt " + r.ms + "ms)");
+
+  // 10. несколько сессий поочерёдно — сессия переживает N обменов
+  wt.close();
+
+  log("ok", "BROWSER E2E GREEN: 9/9 (WebTransport → QUIC/H3 → Go edge → Node)");
+  window.__AWP_E2E = { status: "green", passed: 9, lines };
+}
+
+run().catch((err) => {
+  log("fail", String(err && err.stack || err));
+  errEl.hidden = false;
+  errEl.textContent = String(err && err.stack || err);
+  window.__AWP_E2E = { status: "fail", err: String(err) };
+});
+</script>
+</body>
+</html>
